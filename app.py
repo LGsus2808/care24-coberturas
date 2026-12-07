@@ -1,10 +1,12 @@
 ﻿import os
+import io
 import shutil
 import base64
 import itertools
 import requests
 import pandas as pd
 import streamlit as st
+from PIL import Image
 from groq import Groq
 
 # ---------------------------------------------------------
@@ -75,10 +77,10 @@ if "modo_vista" not in st.session_state:
     st.session_state.modo_vista = "chat"
 
 # ---------------------------------------------------------
-# SINCRONIZACIÓN RÁPIDA DE ARCHIVOS DESDE DRIVE (POR ID)
+# SINCRONIZACIÓN RÁPIDA Y VERIFICADA DE ARCHIVOS DESDE DRIVE
 # ---------------------------------------------------------
 def sincronizar_documentos():
-    """Obtiene el índice de archivos desde Apps Script y descarga cada archivo directamente por ID."""
+    """Obtiene el índice de archivos desde Apps Script y descarga cada archivo verificando su integridad."""
     if not os.path.exists(CARPETA_CONDICIONES) or not os.listdir(CARPETA_CONDICIONES):
         if DRIVE_FOLDER_ID and APPS_SCRIPT_URL:
             with st.spinner("Sincronizando coberturas desde Google Drive..."):
@@ -101,11 +103,15 @@ def sincronizar_documentos():
                             os.makedirs(destino_dir, exist_ok=True)
                             ruta_archivo = os.path.join(destino_dir, arch["nombre"])
 
-                            url_descarga = f"https://drive.google.com/uc?export=download&id={arch['id']}"
+                            url_descarga = f"https://drive.google.com/uc?export=download&confirm=t&id={arch['id']}"
                             r_file = sesion.get(url_descarga, timeout=20)
-                            if r_file.status_code == 200:
+                            content_type = r_file.headers.get("Content-Type", "").lower()
+
+                            if r_file.status_code == 200 and "text/html" not in content_type:
                                 with open(ruta_archivo, "wb") as f:
                                     f.write(r_file.content)
+                            else:
+                                st.warning(f"⚠️ No se pudo descargar '{arch['nombre']}'. Verifica que la carpeta en Drive esté compartida como 'Cualquier persona con el enlace'.")
                 except Exception as e:
                     st.error(f"Error al sincronizar con Drive: {e}")
         else:
@@ -250,33 +256,38 @@ if not st.session_state.autenticado:
     st.stop()
 
 # ---------------------------------------------------------
-# EXTRACCIÓN DE IMÁGENES CON GROQ VISION (CACHEADO)
+# EXTRACCIÓN DE IMÁGENES CON GROQ VISION + PILLOW (CACHEADO)
 # ---------------------------------------------------------
 @st.cache_data(show_spinner=False)
 def transcribir_imagen_con_groq(ruta_imagen, mod_time):
     """
-    Usa un modelo Vision activo de Groq para leer tablas y textos de imágenes.
-    Se cachea por fecha de modificación (mod_time) para no gastar tokens repetidamente.
+    Optimiza la imagen en memoria con Pillow y usa un modelo Vision activo de Groq
+    para transcribir textos, tablas y configuraciones visuales.
     """
     if not pool_keys:
         return "[Imagen no procesada: sin claves API]"
 
-    ext = os.path.splitext(ruta_imagen)[1].lower().replace(".", "")
-    if ext == "jpg":
-        ext = "jpeg"
+    if not os.path.exists(ruta_imagen) or os.path.getsize(ruta_imagen) < 500:
+        return f"[Aviso: El archivo {os.path.basename(ruta_imagen)} está vacío o no se descargó bien]"
 
     try:
-        with open(ruta_imagen, "rb") as img_file:
-            base64_img = base64.b64encode(img_file.read()).decode("utf-8")
+        with Image.open(ruta_imagen) as img:
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=88)
+            base64_img = base64.b64encode(buffer.getvalue()).decode("utf-8")
     except Exception as e:
-        return f"[Error abriendo imagen {os.path.basename(ruta_imagen)}: {e}]"
+        return f"[Error procesando archivo de imagen {os.path.basename(ruta_imagen)}: {e}]"
 
     prompt_vision = (
         "Transcribe con total precisión y fidelidad todos los textos, configuraciones, opciones marcadas, "
         "números, montos, porcentajes, deducibles, copagos y tablas que aparecen en esta imagen de una póliza de seguros. "
-        "Si hay tablas o pantallas de configuración (como OSA), estructúralas claramente en formato Markdown. No inventes ni omitas ningún dato."
+        "Si es una pantalla de configuración (como OSA), describe cada campo y valor visible. No inventes ni omitas ningún dato."
     )
 
+    ultimo_err = ""
     for _ in range(len(GROQ_KEYS)):
         key = next(pool_keys)
         cliente = Groq(api_key=key)
@@ -284,12 +295,15 @@ def transcribir_imagen_con_groq(ruta_imagen, mod_time):
             modelos = cliente.models.list().data
             modelos_vision = [
                 m.id for m in modelos
-                if "vision" in m.id.lower() or "scout" in m.id.lower() or "maverick" in m.id.lower()
+                if "scout" in m.id.lower() or "maverick" in m.id.lower() or "vision" in m.id.lower()
             ]
             if not modelos_vision:
-                modelos_vision = ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.2-90b-vision-preview"]
+                modelos_vision = [
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                    "meta-llama/llama-4-maverick-17b-128e-instruct"
+                ]
 
-            for mod_v in modelos_vision[:2]:
+            for mod_v in modelos_vision[:3]:
                 try:
                     resp = cliente.chat.completions.create(
                         model=mod_v,
@@ -300,7 +314,7 @@ def transcribir_imagen_con_groq(ruta_imagen, mod_time):
                                     {"type": "text", "text": prompt_vision},
                                     {
                                         "type": "image_url",
-                                        "image_url": {"url": f"data:image/{ext};base64,{base64_img}"}
+                                        "image_url": {"url": f"data:image/jpeg;base64,{base64_img}"}
                                     }
                                 ]
                             }
@@ -308,12 +322,14 @@ def transcribir_imagen_con_groq(ruta_imagen, mod_time):
                         temperature=0.0
                     )
                     return resp.choices[0].message.content
-                except Exception:
+                except Exception as e_mod:
+                    ultimo_err = f"[{mod_v}] {e_mod}"
                     continue
-        except Exception:
+        except Exception as e_key:
+            ultimo_err = str(e_key)
             continue
 
-    return f"[Aviso: No se pudo extraer texto visual de {os.path.basename(ruta_imagen)}]"
+    return f"[Aviso: No se pudo extraer texto visual de {os.path.basename(ruta_imagen)}. Detalle: {ultimo_err}]"
 
 # ---------------------------------------------------------
 # DETECCIÓN Y LECTURA JERÁRQUICA DE PÓLIZAS
@@ -550,7 +566,7 @@ def panel_administrador():
                 st.warning("Completa todos los campos obligatorios.")
 
 # ---------------------------------------------------------
-# INTERFAZ PRINCIPAL DE CONSULTA Y CHATBOT
+# INTERFAZ PRINCIPAL DE CONSULTA Y CHATBOT (SOLO ASISTENTE IA)
 # ---------------------------------------------------------
 def app_principal():
     sincronizar_documentos()
@@ -609,49 +625,45 @@ def app_principal():
             options=list(dict_polizas.keys())
         )
 
-        col_doc, col_chat = st.columns([1, 1], gap="medium")
+        # Carga interna del contexto (sin mostrar el cuadro de Contenido Consolidado en pantalla)
+        ruta_poliza = dict_polizas[poliza_seleccionada]
+        with st.spinner("Cargando información vigente de la póliza..."):
+            contenido_completo, imagenes_poliza = leer_contenido_poliza(ruta_poliza)
 
-        with col_doc:
-            st.markdown("### 📄 Contenido Consolidado")
-            ruta_poliza = dict_polizas[poliza_seleccionada]
-            with st.spinner("Consolidando texto y transcribiendo tablas visuales..."):
-                contenido_completo, imagenes_poliza = leer_contenido_poliza(ruta_poliza)
-            st.text_area("Vista previa (Sección 1: Actualizado > Sección 2: Base):", contenido_completo, height=520)
+        st.divider()
 
-        with col_chat:
-            col_titulo, col_btn_limpiar = st.columns([3, 1])
-            with col_titulo:
-                st.markdown("### 💬 Asistente IA")
-            with col_btn_limpiar:
-                if st.button("🧹 Limpiar", use_container_width=True):
-                    st.session_state.historial_chat = []
-                    st.rerun()
+        col_titulo, col_btn_limpiar = st.columns([4, 1])
+        with col_titulo:
+            st.markdown("### 💬 Asistente IA")
+        with col_btn_limpiar:
+            if st.button("🧹 Limpiar Chat", use_container_width=True):
+                st.session_state.historial_chat = []
+                st.rerun()
 
-            if prompt_usuario := st.chat_input("Escribe tu consulta sobre la póliza..."):
-                with st.spinner("Analizando actualizaciones vigentes y condicionado..."):
-                    respuesta_ia = consultar_ia(contenido_completo, prompt_usuario)
+        if prompt_usuario := st.chat_input("Escribe tu consulta sobre la póliza..."):
+            with st.spinner("Analizando actualizaciones vigentes y condicionado..."):
+                respuesta_ia = consultar_ia(contenido_completo, prompt_usuario)
 
-                    # Detectar si la pregunta o respuesta hace referencia a OSA (u otra imagen nombrada)
-                    imagenes_a_mostrar = []
-                    texto_busqueda = (prompt_usuario + " " + respuesta_ia).lower()
-                    if "osa" in texto_busqueda and "osa" in imagenes_poliza:
-                        imagenes_a_mostrar.append(imagenes_poliza["osa"])
+                imagenes_a_mostrar = []
+                texto_busqueda = (prompt_usuario + " " + respuesta_ia).lower()
+                if "osa" in texto_busqueda and "osa" in imagenes_poliza:
+                    imagenes_a_mostrar.append(imagenes_poliza["osa"])
 
-                    st.session_state.historial_chat.insert(0, {
-                        "pregunta": prompt_usuario,
-                        "respuesta": respuesta_ia,
-                        "imagenes": imagenes_a_mostrar
-                    })
-                    st.rerun()
+                st.session_state.historial_chat.insert(0, {
+                    "pregunta": prompt_usuario,
+                    "respuesta": respuesta_ia,
+                    "imagenes": imagenes_a_mostrar
+                })
+                st.rerun()
 
-            for turno in st.session_state.historial_chat:
-                with st.chat_message("user"):
-                    st.write(turno["pregunta"])
-                with st.chat_message("assistant"):
-                    st.write(turno["respuesta"])
-                    for ruta_img in turno.get("imagenes", []):
-                        if os.path.exists(ruta_img):
-                            st.image(ruta_img, caption="Referencia visual: Configuración en plataforma OSA", use_container_width=True)
-                st.divider()
+        for turno in st.session_state.historial_chat:
+            with st.chat_message("user"):
+                st.write(turno["pregunta"])
+            with st.chat_message("assistant"):
+                st.write(turno["respuesta"])
+                for ruta_img in turno.get("imagenes", []):
+                    if os.path.exists(ruta_img):
+                        st.image(ruta_img, caption="Referencia visual: Configuración en plataforma OSA", width=650)
+            st.divider()
 
 app_principal()
