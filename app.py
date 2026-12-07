@@ -337,17 +337,17 @@ def cargar_polizas_disponibles():
 
 def leer_contenido_poliza(ruta_carpeta):
     """
-    Lee primero la carpeta ACTUALIZACION (TXT + Imágenes) y luego el condicionado base
-    (TXT + imagenes_revision), marcando la prioridad absoluta de vigencia.
+    Lee primero la carpeta ACTUALIZADO (TXT + Imágenes) como máxima prioridad,
+    luego el TXT en la raíz de la cobertura y finalmente las imágenes de imagenes_revision.
     """
     bloque_actualizacion = []
     bloque_base = []
     extensiones_img = (".png", ".jpg", ".jpeg", ".webp")
 
-    # 1. PRIORIDAD MÁXIMA: Carpeta ACTUALIZACION
+    # 1. PRIORIDAD MÁXIMA: Carpeta ACTUALIZADO (soporta TXT e Imágenes)
     for nombre_sub in sorted(os.listdir(ruta_carpeta)):
         ruta_sub = os.path.join(ruta_carpeta, nombre_sub)
-        if os.path.isdir(ruta_sub) and nombre_sub.strip().upper() == "ACTUALIZACION":
+        if os.path.isdir(ruta_sub) and nombre_sub.strip().upper() in ("ACTUALIZADO", "ACTUALIZACION"):
             for archivo in sorted(os.listdir(ruta_sub)):
                 ruta_arch = os.path.join(ruta_sub, archivo)
                 if not os.path.isfile(ruta_arch):
@@ -365,11 +365,11 @@ def leer_contenido_poliza(ruta_carpeta):
                         f"=== [ACTUALIZACIÓN VIGENTE - IMAGEN/TABLA: {archivo}] ===\n{texto_img}"
                     )
 
-    # 2. CONDICIONADO GENERAL BASE (TXT en la raíz de la póliza)
+    # 2. CONDICIONADO GENERAL BASE (TXT en la raíz de la carpeta de cobertura)
     for archivo in sorted(os.listdir(ruta_carpeta)):
         ruta_arch = os.path.join(ruta_carpeta, archivo)
         if os.path.isfile(ruta_arch) and archivo.lower().endswith(".txt"):
-            if archivo.lower() == "actualizacion.txt":
+            if archivo.lower() in ("actualizado.txt", "actualizacion.txt"):
                 with open(ruta_arch, "r", encoding="utf-8", errors="ignore") as f:
                     bloque_actualizacion.append(
                         f"=== [ACTUALIZACIÓN VIGENTE - {archivo}] ===\n{f.read().strip()}"
@@ -380,30 +380,31 @@ def leer_contenido_poliza(ruta_carpeta):
                         f"--- [CONDICIONADO GENERAL BASE: {archivo}] ---\n{f.read().strip()}"
                     )
 
-    # 3. TABLAS DEL CONDICIONADO BASE (Carpeta imagenes_revision)
-    ruta_imgs_rev = os.path.join(ruta_carpeta, "imagenes_revision")
-    if os.path.isdir(ruta_imgs_rev):
-        for archivo in sorted(os.listdir(ruta_imgs_rev)):
-            ruta_arch = os.path.join(ruta_imgs_rev, archivo)
-            if os.path.isfile(ruta_arch) and archivo.lower().endswith(extensiones_img):
-                mod_time = os.path.getmtime(ruta_arch)
-                texto_img = transcribir_imagen_con_groq(ruta_arch, mod_time)
-                bloque_base.append(
-                    f"--- [TABLA DEL CONDICIONADO BASE ({archivo})] ---\n{texto_img}"
-                )
+    # 3. IMÁGENES DEL CONDICIONADO BASE (Carpeta imagenes_revision)
+    for nombre_sub in sorted(os.listdir(ruta_carpeta)):
+        ruta_imgs_rev = os.path.join(ruta_carpeta, nombre_sub)
+        if os.path.isdir(ruta_imgs_rev) and nombre_sub.strip().lower() == "imagenes_revision":
+            for archivo in sorted(os.listdir(ruta_imgs_rev)):
+                ruta_arch = os.path.join(ruta_imgs_rev, archivo)
+                if os.path.isfile(ruta_arch) and archivo.lower().endswith(extensiones_img):
+                    mod_time = os.path.getmtime(ruta_arch)
+                    texto_img = transcribir_imagen_con_groq(ruta_arch, mod_time)
+                    bloque_base.append(
+                        f"--- [TABLA DEL CONDICIONADO BASE ({archivo})] ---\n{texto_img}"
+                    )
 
     resultado = []
     if bloque_actualizacion:
         resultado.append(
             "******************************************************************\n"
-            "SECCIÓN 1: DATA ACTUALIZADA (MÁXIMA PRIORIDAD Y VIGENCIA ACTUAL)\n"
+            "SECCIÓN 1: CARPETA ACTUALIZADO (MÁXIMA PRIORIDAD Y VIGENCIA ACTUAL)\n"
             "******************************************************************\n" +
             "\n\n".join(bloque_actualizacion)
         )
     if bloque_base:
         resultado.append(
             "******************************************************************\n"
-            "SECCIÓN 2: CONDICIONADO GENERAL BASE (APLICAR SOLO SI NO FUE MODIFICADO ARRIBA)\n"
+            "SECCIÓN 2: CONDICIONADO GENERAL BASE (APLICAR SOLO SI NO FUE MODIFICADO EN ACTUALIZADO)\n"
             "******************************************************************\n" +
             "\n\n".join(bloque_base)
         )
@@ -424,10 +425,10 @@ def consultar_ia(contexto, pregunta):
         "Eres el asistente especializado en coberturas de salud y seguros de Care24. "
         "Responde de forma clara, directa y fundamentada a las dudas del asesor.\n\n"
         "REGLA SUPREMA DE VIGENCIA Y JERARQUÍA:\n"
-        "1. El contexto está dividido en 'SECCIÓN 1: DATA ACTUALIZADA' y 'SECCIÓN 2: CONDICIONADO GENERAL BASE'.\n"
+        "1. El contexto está dividido en 'SECCIÓN 1: CARPETA ACTUALIZADO' y 'SECCIÓN 2: CONDICIONADO GENERAL BASE'.\n"
         "2. Si existe cualquier contradicción entre ambas secciones (por ejemplo, precios, copagos, deducibles, "
-        "topes de edad o condiciones de acceso), la 'SECCIÓN 1: DATA ACTUALIZADA' SIEMPRE tiene la verdad absoluta y anula lo que diga la SECCIÓN 2.\n"
-        "3. Menciona brevemente si el dato proviene de la actualización vigente cuando aplique.\n"
+        "topes de edad o condiciones de acceso), la 'SECCIÓN 1: CARPETA ACTUALIZADO' SIEMPRE tiene la verdad absoluta y anula lo que diga la SECCIÓN 2.\n"
+        "3. Menciona brevemente si el dato proviene de la carpeta ACTUALIZADO cuando aplique.\n"
         "4. Si el dato consultado no aparece en ninguna sección, indícalo claramente sin inventar."
     )
 
@@ -608,7 +609,7 @@ def app_principal():
             ruta_poliza = dict_polizas[poliza_seleccionada]
             with st.spinner("Consolidando texto y transcribiendo tablas visuales..."):
                 contenido_completo = leer_contenido_poliza(ruta_poliza)
-            st.text_area("Vista previa (Sección 1: Actualizaciones > Sección 2: Base):", contenido_completo, height=520)
+            st.text_area("Vista previa (Sección 1: Actualizado > Sección 2: Base):", contenido_completo, height=520)
 
         with col_chat:
             col_titulo, col_btn_limpiar = st.columns([3, 1])
