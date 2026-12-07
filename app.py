@@ -75,21 +75,23 @@ if "modo_vista" not in st.session_state:
     st.session_state.modo_vista = "chat"
 
 # ---------------------------------------------------------
-# SINCRONIZACIÓN DE ARCHIVOS DESDE DRIVE (VÍA APPS SCRIPT)
+# SINCRONIZACIÓN RÁPIDA DE ARCHIVOS DESDE DRIVE (POR ID)
 # ---------------------------------------------------------
 def sincronizar_documentos():
-    """Descarga las carpetas de condicionados desde Drive a través de Google Apps Script."""
+    """Obtiene el índice de archivos desde Apps Script y descarga cada archivo directamente por ID."""
     if not os.path.exists(CARPETA_CONDICIONES) or not os.listdir(CARPETA_CONDICIONES):
         if DRIVE_FOLDER_ID and APPS_SCRIPT_URL:
             with st.spinner("Sincronizando coberturas desde Google Drive..."):
                 try:
-                    resp = requests.get(APPS_SCRIPT_URL, params={"folderId": DRIVE_FOLDER_ID}, timeout=45)
+                    resp = requests.get(APPS_SCRIPT_URL, params={"folderId": DRIVE_FOLDER_ID}, timeout=25)
                     datos = resp.json()
                     if datos.get("status") != "ok":
                         st.error(f"Error en Drive Bridge: {datos.get('msg')}")
                         return
 
                     os.makedirs(CARPETA_CONDICIONES, exist_ok=True)
+                    sesion = requests.Session()
+
                     for item in datos.get("data", []):
                         ruta_poliza = os.path.join(CARPETA_CONDICIONES, item["poliza"])
                         os.makedirs(ruta_poliza, exist_ok=True)
@@ -99,12 +101,11 @@ def sincronizar_documentos():
                             os.makedirs(destino_dir, exist_ok=True)
                             ruta_archivo = os.path.join(destino_dir, arch["nombre"])
 
-                            if arch["tipo"] == "txt":
-                                with open(ruta_archivo, "w", encoding="utf-8") as f:
-                                    f.write(arch["contenido"])
-                            elif arch["tipo"] == "img":
+                            url_descarga = f"https://drive.google.com/uc?export=download&id={arch['id']}"
+                            r_file = sesion.get(url_descarga, timeout=20)
+                            if r_file.status_code == 200:
                                 with open(ruta_archivo, "wb") as f:
-                                    f.write(base64.b64decode(arch["contenido_b64"]))
+                                    f.write(r_file.content)
                 except Exception as e:
                     st.error(f"Error al sincronizar con Drive: {e}")
         else:
@@ -141,11 +142,9 @@ def enviar_peticion_apps_script(payload):
 # PANTALLA DE AUTENTICACIÓN CENTRADA Y COMPACTA
 # ---------------------------------------------------------
 def login():
-    # Centrar el bloque de login usando columnas laterales de espaciado
     _, col_centro, _ = st.columns([1.2, 1.4, 1.2])
 
     with col_centro:
-        # Mostrar logo centrado
         if os.path.exists(LOGO_PATH):
             _, col_logo, _ = st.columns([1, 1.5, 1])
             with col_logo:
