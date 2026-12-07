@@ -272,9 +272,9 @@ def transcribir_imagen_con_groq(ruta_imagen, mod_time):
         return f"[Error abriendo imagen {os.path.basename(ruta_imagen)}: {e}]"
 
     prompt_vision = (
-        "Transcribe con total precisión y fidelidad todos los textos, números, montos, "
-        "porcentajes, deducibles, copagos y tablas que aparecen en esta imagen de una póliza de seguros. "
-        "Si hay tablas, estructúralas claramente en formato Markdown. No inventes ni omitas ningún dato."
+        "Transcribe con total precisión y fidelidad todos los textos, configuraciones, opciones marcadas, "
+        "números, montos, porcentajes, deducibles, copagos y tablas que aparecen en esta imagen de una póliza de seguros. "
+        "Si hay tablas o pantallas de configuración (como OSA), estructúralas claramente en formato Markdown. No inventes ni omitas ningún dato."
     )
 
     for _ in range(len(GROQ_KEYS)):
@@ -339,9 +339,11 @@ def leer_contenido_poliza(ruta_carpeta):
     """
     Lee primero la carpeta ACTUALIZADO (TXT + Imágenes) como máxima prioridad,
     luego el TXT en la raíz de la cobertura y finalmente las imágenes de imagenes_revision.
+    También devuelve un diccionario con las rutas de las imágenes encontradas (ej. 'osa').
     """
     bloque_actualizacion = []
     bloque_base = []
+    imagenes_disponibles = {}
     extensiones_img = (".png", ".jpg", ".jpeg", ".webp")
 
     # 1. PRIORIDAD MÁXIMA: Carpeta ACTUALIZADO (soporta TXT e Imágenes)
@@ -359,10 +361,12 @@ def leer_contenido_poliza(ruta_carpeta):
                             f"=== [ACTUALIZACIÓN VIGENTE - ARCHIVO: {archivo}] ===\n{f.read().strip()}"
                         )
                 elif archivo.lower().endswith(extensiones_img):
+                    nombre_base_img = os.path.splitext(archivo)[0].strip().lower()
+                    imagenes_disponibles[nombre_base_img] = ruta_arch
                     mod_time = os.path.getmtime(ruta_arch)
                     texto_img = transcribir_imagen_con_groq(ruta_arch, mod_time)
                     bloque_actualizacion.append(
-                        f"=== [ACTUALIZACIÓN VIGENTE - IMAGEN/TABLA: {archivo}] ===\n{texto_img}"
+                        f"=== [ACTUALIZACIÓN VIGENTE - IMAGEN/CONFIGURACIÓN ({archivo})] ===\n{texto_img}"
                     )
 
     # 2. CONDICIONADO GENERAL BASE (TXT en la raíz de la carpeta de cobertura)
@@ -387,6 +391,9 @@ def leer_contenido_poliza(ruta_carpeta):
             for archivo in sorted(os.listdir(ruta_imgs_rev)):
                 ruta_arch = os.path.join(ruta_imgs_rev, archivo)
                 if os.path.isfile(ruta_arch) and archivo.lower().endswith(extensiones_img):
+                    nombre_base_img = os.path.splitext(archivo)[0].strip().lower()
+                    if nombre_base_img not in imagenes_disponibles:
+                        imagenes_disponibles[nombre_base_img] = ruta_arch
                     mod_time = os.path.getmtime(ruta_arch)
                     texto_img = transcribir_imagen_con_groq(ruta_arch, mod_time)
                     bloque_base.append(
@@ -409,7 +416,7 @@ def leer_contenido_poliza(ruta_carpeta):
             "\n\n".join(bloque_base)
         )
 
-    return "\n\n".join(resultado)
+    return "\n\n".join(resultado), imagenes_disponibles
 
 # ---------------------------------------------------------
 # MOTOR DE CONSULTA CON JERARQUÍA Y FILTRO DE MODELOS GROQ
@@ -427,7 +434,7 @@ def consultar_ia(contexto, pregunta):
         "REGLA SUPREMA DE VIGENCIA Y JERARQUÍA:\n"
         "1. El contexto está dividido en 'SECCIÓN 1: CARPETA ACTUALIZADO' y 'SECCIÓN 2: CONDICIONADO GENERAL BASE'.\n"
         "2. Si existe cualquier contradicción entre ambas secciones (por ejemplo, precios, copagos, deducibles, "
-        "topes de edad o condiciones de acceso), la 'SECCIÓN 1: CARPETA ACTUALIZADO' SIEMPRE tiene la verdad absoluta y anula lo que diga la SECCIÓN 2.\n"
+        "topes de edad, configuración de plataforma OSA o condiciones de acceso), la 'SECCIÓN 1: CARPETA ACTUALIZADO' SIEMPRE tiene la verdad absoluta y anula lo que diga la SECCIÓN 2.\n"
         "3. Menciona brevemente si el dato proviene de la carpeta ACTUALIZADO cuando aplique.\n"
         "4. Si el dato consultado no aparece en ninguna sección, indícalo claramente sin inventar."
     )
@@ -608,7 +615,7 @@ def app_principal():
             st.markdown("### 📄 Contenido Consolidado")
             ruta_poliza = dict_polizas[poliza_seleccionada]
             with st.spinner("Consolidando texto y transcribiendo tablas visuales..."):
-                contenido_completo = leer_contenido_poliza(ruta_poliza)
+                contenido_completo, imagenes_poliza = leer_contenido_poliza(ruta_poliza)
             st.text_area("Vista previa (Sección 1: Actualizado > Sección 2: Base):", contenido_completo, height=520)
 
         with col_chat:
@@ -623,9 +630,17 @@ def app_principal():
             if prompt_usuario := st.chat_input("Escribe tu consulta sobre la póliza..."):
                 with st.spinner("Analizando actualizaciones vigentes y condicionado..."):
                     respuesta_ia = consultar_ia(contenido_completo, prompt_usuario)
+
+                    # Detectar si la pregunta o respuesta hace referencia a OSA (u otra imagen nombrada)
+                    imagenes_a_mostrar = []
+                    texto_busqueda = (prompt_usuario + " " + respuesta_ia).lower()
+                    if "osa" in texto_busqueda and "osa" in imagenes_poliza:
+                        imagenes_a_mostrar.append(imagenes_poliza["osa"])
+
                     st.session_state.historial_chat.insert(0, {
                         "pregunta": prompt_usuario,
-                        "respuesta": respuesta_ia
+                        "respuesta": respuesta_ia,
+                        "imagenes": imagenes_a_mostrar
                     })
                     st.rerun()
 
@@ -634,6 +649,9 @@ def app_principal():
                     st.write(turno["pregunta"])
                 with st.chat_message("assistant"):
                     st.write(turno["respuesta"])
+                    for ruta_img in turno.get("imagenes", []):
+                        if os.path.exists(ruta_img):
+                            st.image(ruta_img, caption="Referencia visual: Configuración en plataforma OSA", use_container_width=True)
                 st.divider()
 
 app_principal()
