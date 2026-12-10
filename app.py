@@ -79,14 +79,19 @@ if "modo_vista" not in st.session_state:
 # ---------------------------------------------------------
 # SINCRONIZACIÓN RÁPIDA Y VERIFICADA DE ARCHIVOS DESDE DRIVE
 # ---------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def obtener_indice_drive(folder_id, script_url):
+    """Consulta el listado de archivos en Apps Script una vez por hora con margen de 60s."""
+    resp = requests.get(script_url, params={"folderId": folder_id}, timeout=60)
+    return resp.json()
+
 def sincronizar_documentos():
     """Obtiene el índice de archivos desde Apps Script y descarga cada archivo verificando su integridad."""
     if not os.path.exists(CARPETA_CONDICIONES) or not os.listdir(CARPETA_CONDICIONES):
         if DRIVE_FOLDER_ID and APPS_SCRIPT_URL:
             with st.spinner("Sincronizando coberturas desde Google Drive..."):
                 try:
-                    resp = requests.get(APPS_SCRIPT_URL, params={"folderId": DRIVE_FOLDER_ID}, timeout=25)
-                    datos = resp.json()
+                    datos = obtener_indice_drive(DRIVE_FOLDER_ID, APPS_SCRIPT_URL)
                     if datos.get("status") != "ok":
                         st.error(f"Error en Drive Bridge: {datos.get('msg')}")
                         return
@@ -104,7 +109,7 @@ def sincronizar_documentos():
                             ruta_archivo = os.path.join(destino_dir, arch["nombre"])
 
                             url_descarga = f"https://drive.google.com/uc?export=download&confirm=t&id={arch['id']}"
-                            r_file = sesion.get(url_descarga, timeout=20)
+                            r_file = sesion.get(url_descarga, timeout=25)
                             content_type = r_file.headers.get("Content-Type", "").lower()
 
                             if r_file.status_code == 200 and "text/html" not in content_type:
