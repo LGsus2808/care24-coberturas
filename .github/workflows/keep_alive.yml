@@ -2,14 +2,35 @@ name: Mantener Activo Care24
 
 on:
   schedule:
-    # Se ejecuta cada 20 minutos todos los días
-    - cron: '*/20 * * * *'
-  workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub para probar
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
 
 jobs:
-  ping:
+  keep-awake:
     runs-on: ubuntu-latest
     steps:
-      - name: Enviar ping HTTP a Streamlit
+      - name: Instalar Playwright y Chromium
         run: |
-          curl -I -s -L "https://care24-coberturas-kcbs8aokl9fsnf5mqejg8p.streamlit.app/" | head -n 1
+          pip install playwright
+          playwright install chromium
+
+      - name: Visitar app con navegador real y despertar si es necesario
+        run: |
+          python -c "
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto('https://care24-coberturas-kcbs8aokl9fsnf5mqejg8p.streamlit.app/', wait_until='networkidle', timeout=60000)
+              page.wait_for_timeout(5000)
+
+              boton = page.locator('button:has-text(\"Yes, get this app back up!\")')
+              if boton.count() > 0:
+                  print('App dormida detectada. Despertando...')
+                  boton.click()
+                  page.wait_for_timeout(20000)
+
+              print('Estado final de página:', page.title())
+              browser.close()
+          "
